@@ -5,12 +5,18 @@
   "main": "app.js",
   "scripts": {
     "start": "node app.js",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test",
+    "check": "node --check app.js && node --check public/clock.js && node --check public/analog-clock.js",
     "dev": "node --inspect --watch-path=./ ./app.js"
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
+  "packageManager": "pnpm@12.3.4",
+  "engines": {
+    "node": ">=22",
+    "pnpm": ">=12 <13"
+  },
   "dependencies": {
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",

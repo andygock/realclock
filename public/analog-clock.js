@@ -7,9 +7,20 @@
 (() => {
   "use strict";
 
+  // Keep the digital clock usable if this optional component is unsupported.
+  if (
+    typeof customElements === "undefined" ||
+    typeof HTMLElement === "undefined" ||
+    typeof HTMLElement.prototype.attachShadow !== "function" ||
+    typeof HTMLElement.prototype.animate !== "function"
+  ) {
+    return;
+  }
+
   const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
   const toNumber = (value, fallback) => {
+    if (value == null || String(value).trim() === "") return fallback;
     const n = Number(value);
     return Number.isFinite(n) ? n : fallback;
   };
@@ -79,6 +90,7 @@
       this.attachShadow({ mode: "open" });
 
       this._pendingRebuild = false;
+      this._updateQueued = false;
 
       // Time model:
       // - "system": epoch = Date.now()
@@ -88,7 +100,7 @@
         manualEpochMs: 0,
         manualSetSystemNowMs: 0,
         driftMs: 0,
-        tzOffsetMin: -new Date().getTimezoneOffset(),
+        tzOffsetMin: null,
       };
 
       this._props = {
@@ -124,7 +136,8 @@
     }
 
     connectedCallback() {
-      this._readAllAttributes();
+      this._pendingRebuild = false;
+      this._updateQueued = false;
       this._render();
       this._startResync();
       document.addEventListener("visibilitychange", this._visibilityHandler, {
@@ -138,13 +151,17 @@
       this._cancelAnimations();
     }
 
-    attributeChangedCallback(name) {
+    attributeChangedCallback(name, oldValue, newValue) {
+      if (oldValue === newValue) return;
+      // Read only the changed attribute so imperative API values are preserved.
+      this._readAttribute(name);
       if (name === "size") this._pendingRebuild = true;
+      if (this._updateQueued) return;
+      this._updateQueued = true;
       queueMicrotask(() => {
-        // Only update the changed attribute. This preserves values set through
-        // pause(), setEpochMs(), and the other imperative APIs.
-        this._readAttribute(name);
-        if (!this.shadowRoot) return;
+        if (!this._updateQueued) return;
+        this._updateQueued = false;
+        if (!this.isConnected) return;
 
         if (this._pendingRebuild) {
           this._pendingRebuild = false;
@@ -154,7 +171,6 @@
 
         // For most attribute changes, re-apply props then re-phase animations
         this._applyStaticProps();
-        this._ensureAnimations();
         this._phaseCorrectAll(true);
       });
     }
@@ -216,12 +232,6 @@
       this._phaseCorrectAll(true);
     }
 
-    _readAllAttributes() {
-      for (const name of AnalogClock.observedAttributes) {
-        this._readAttribute(name);
-      }
-    }
-
     _readAttribute(name) {
       const value = this.getAttribute(name);
 
@@ -261,7 +271,7 @@
         case "timezone-offset-minutes":
           this._time.tzOffsetMin = hasAttr(this, name)
             ? clamp(toNumber(value, 0), -14 * 60, 14 * 60)
-            : -new Date().getTimezoneOffset();
+            : null;
           break;
         case "tick-offset-ms":
           this._props.tickOffsetMs = clamp(
@@ -340,8 +350,8 @@
 
       const style = document.createElement("style");
       style.textContent = `
-              :host { display: inline-block; line-height: 0; }
-              svg { width: ${size}px; height: ${size}px; display: block; }
+              :host { display: inline-block; width: ${size}px; max-width: 100%; line-height: 0; }
+              svg { width: 100%; height: auto; display: block; }
               .hand, .marker { vector-effect: non-scaling-stroke; stroke-linecap: round; }
             `;
 
@@ -423,7 +433,7 @@
         centreCap,
       };
 
-      this._buildMarkers();
+      this._markerGeometry = null;
       this._applyStaticProps();
 
       this._cancelAnimations();
@@ -434,8 +444,6 @@
     _buildMarkers() {
       const g = this._els.markersGroup;
       if (!g) return;
-      g.replaceChildren();
-
       const svgNS = "http://www.w3.org/2000/svg";
       const size = this._props.size;
       const half = size / 2;
@@ -453,6 +461,15 @@
         "minute-marker-width",
         "minuteMarkerWidth"
       );
+
+      const geometry = [size, rimWidth, bigLen, bigW, smallLen, smallW];
+      if (
+        this._markerGeometry?.every((value, index) => value === geometry[index])
+      ) {
+        return;
+      }
+      this._markerGeometry = geometry;
+      g.replaceChildren();
 
       const rimInset = rimWidth / 2;
       const outerR = half - rimInset - 2;
@@ -530,9 +547,10 @@
         50
       );
 
-      const minuteMarkerColourExplicit = hasAttr(this, "minute-marker-color");
+      const minuteMarkerColourExplicit =
+        this._props.minuteMarkerColor.trim() !== "";
       const minuteMarkerColour = minuteMarkerColourExplicit
-        ? this.getAttribute("minute-marker-color")
+        ? this._props.minuteMarkerColor
         : this._props.markerColor;
 
       const markers = markersGroup?.querySelectorAll("line.marker") ?? [];
@@ -610,7 +628,7 @@
     }
 
     _ensureAnimations() {
-      if (!this._els.secondWrap) return;
+      if (!this.isConnected || !this._els.secondWrap) return;
 
       // Second hand: continuous 60s rotation with a smooth sweep.
       if (!this._anims.second) {
@@ -661,10 +679,9 @@
       const epochMs = this._epochMsNow();
 
       // Re-evaluate the browser's local offset so a long-open page follows DST.
-      // An explicit timezone attribute remains a fixed-offset override.
-      const timezoneOffsetMin = hasAttr(this, "timezone-offset-minutes")
-        ? this._time.tzOffsetMin
-        : -new Date(epochMs).getTimezoneOffset();
+      // Attributes and the imperative API both provide fixed-offset overrides.
+      const timezoneOffsetMin =
+        this._time.tzOffsetMin ?? -new Date(epochMs).getTimezoneOffset();
       const t = epochMs + timezoneOffsetMin * 60000;
 
       // Phase within each period

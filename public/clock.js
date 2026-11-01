@@ -1,5 +1,11 @@
 (() => {
   const serverUrl = "/api/time";
+  const syncIntervalMs = 5 * 60 * 1000;
+  const clock = document.getElementById("clock");
+  const date = document.getElementById("date");
+  const stats = document.getElementById("stats");
+  const bar = document.getElementById("progress-bar");
+  const fill = document.getElementById("progress-fill");
 
   // calculate the offset of API server time compared with local time, in milliseconds
   // compensates for network latency, assume equal round trip time in each direction
@@ -10,42 +16,48 @@
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5000);
 
-    let response;
     try {
-      response = await fetch(serverUrl, {
+      const response = await fetch(serverUrl, {
         cache: "no-store",
         signal: controller.signal,
       });
+      if (!response.ok) {
+        throw new Error(`Time request failed with HTTP ${response.status}`);
+      }
+
+      //
+      // expect a UTC response from the local API
+      //
+      // { milliseconds: 1759640048519, datetime: "2025-10-05T04:54:08.519Z" }
+      //
+
+      const json = await response.json();
+
+      // performance.now() is monotonic, so a system-clock adjustment during the
+      // request cannot produce a negative or otherwise corrupt round-trip time.
+      const roundTripTime = performance.now() - monotonicStart;
+
+      // A wall-clock jump invalidates an offset measured against the old clock.
+      if (Math.abs(Date.now() - clientTimeStart - roundTripTime) > 100) {
+        throw new Error("System time changed during the time request");
+      }
+
+      // Parse the server's datetime string into a Date object
+      const serverTime = new Date(
+        typeof json?.datetime === "string" ? json.datetime : NaN
+      );
+      const serverUtc = serverTime.getTime();
+
+      if (!Number.isFinite(serverUtc)) {
+        throw new Error("Time response did not include a valid datetime");
+      }
+
+      const timeOffset = serverUtc - (clientTimeStart + roundTripTime / 2);
+      return { offset: timeOffset, roundTripTime };
     } finally {
+      // Cover body consumption as well as receipt of the response headers.
       clearTimeout(timeout);
     }
-
-    if (!response.ok) {
-      throw new Error(`Time request failed with HTTP ${response.status}`);
-    }
-
-    //
-    // expect json response in this format, in UTC, from local server in _time-server
-    //
-    // { milliseconds: 1759640048519, datetime: "2025-10-05T04:54:08.519Z" }
-    //
-
-    const json = await response.json();
-
-    // performance.now() is monotonic, so a system-clock adjustment during the
-    // request cannot produce a negative or otherwise corrupt round-trip time.
-    const roundTripTime = performance.now() - monotonicStart;
-
-    // Parse the server's datetime string into a Date object
-    const serverTime = new Date(json.datetime);
-    const serverUtc = serverTime.getTime();
-
-    if (!Number.isFinite(serverUtc)) {
-      throw new Error("Time response did not include a valid datetime");
-    }
-
-    const timeOffset = serverUtc - (clientTimeStart + roundTripTime / 2);
-    return { offset: timeOffset, roundTripTime };
   };
 
   // Take several samples, discard the slowest requests, and use the median of
@@ -88,6 +100,7 @@
     return {
       offset: offsets[Math.floor(offsets.length / 2)],
       range: offsets[offsets.length - 1] - offsets[0],
+      roundTripTime: fastestSamples[0].roundTripTime,
     };
   };
 
@@ -99,27 +112,12 @@
     return `${hours}:${minutes}:${seconds}`;
   };
 
-  const getDaySuffix = (day) => {
-    if (day > 3 && day < 21) return "th";
-    switch (day % 10) {
-      case 1:
-        return "st";
-      case 2:
-        return "nd";
-      case 3:
-        return "rd";
-      default:
-        return "th";
-    }
-  };
-
   // format the date
   const formatDate = (date) => {
     const day = date.getDate();
-    const month = date.getMonth() + 1;
     const year = date.getFullYear();
 
-    // format e.g Monday 1st January 2021
+    // format e.g Friday, 1 January 2021
     return `${date.toLocaleDateString("en-GB", {
       weekday: "long",
     })}, ${day} ${date.toLocaleDateString("en-GB", {
@@ -129,19 +127,13 @@
 
   // function to return a string saying how behind or ahead the clock, use descriptive text for the time offset
   // e.g "slightly behind"
-  // under 0.100 seconds, "exact"
+  // under 0.100 seconds, "close to server time"
   // 0.1 to 0.5 seconds, "slightly ahead/behind"
   // over 0.5 seconds, "ahead/behind"
   const getTimeOffsetDescription = (offset) => {
     const error = Math.abs(offset) / 1000;
-    if (error <= 0.1) return "exact";
-
-    const pre = () => {
-      if (error > 0.1 && error < 0.5) return "slightly";
-      if (error >= 0.5) return "";
-    };
-
-    return `${pre()}${offset <= 0 ? " ahead" : " behind"}`;
+    if (error <= 0.1) return "close to server time";
+    return `${error < 0.5 ? "slightly " : ""}${offset <= 0 ? "ahead" : "behind"}`;
   };
 
   const resizeFont = () => {
@@ -150,10 +142,10 @@
     const newFontSize = Math.min(width * 0.2, height * 0.5);
 
     // set font size of clock
-    document.getElementById("clock").style.fontSize = `${newFontSize}px`;
+    clock.style.fontSize = `${newFontSize}px`;
 
     // set font size of date to be 15% of clock font size
-    document.getElementById("date").style.fontSize = `${newFontSize * 0.15}px`;
+    date.style.fontSize = `${newFontSize * 0.15}px`;
   };
 
   const analogClockEl = document.getElementById("analog-clock");
@@ -169,7 +161,6 @@
   };
 
   const setStatsText = (message) => {
-    const stats = document.getElementById("stats");
     const p = document.createElement("p");
     p.textContent = message;
     stats.replaceChildren(p);
@@ -180,11 +171,9 @@
     const { highlight, dim } = opts;
 
     // update the time in the DOM
-    const clock = document.getElementById("clock");
     clock.textContent = formatTime(time);
 
     // update the date in the DOM
-    const date = document.getElementById("date");
     date.textContent = formatDate(time);
 
     // highlight the text if the seconds are a multiple of 5
@@ -194,7 +183,7 @@
       clock.classList.remove("highlight");
     }
 
-    // dim clock and date text when not synchronized
+    // dim clock and date text when not synchronised
     if (dim) {
       clock.classList.add("dim");
       date.classList.add("dim");
@@ -205,36 +194,28 @@
   };
 
   // update the progress bar
+  let previousBarPhase = null;
   const updateBar = (time) => {
     const seconds = time.getSeconds();
     const milliseconds = time.getMilliseconds();
     const totalSeconds = seconds + milliseconds / 1000;
     const phase = Math.floor(totalSeconds / 5) % 2;
     const progressInPhase = totalSeconds % 5;
-    const widthPercent = (progressInPhase / 5) * 100;
-
-    const bar = document.getElementById("progress-bar");
-    const fill = document.getElementById("progress-fill");
-
-    if (phase === 0) {
-      bar.style.backgroundColor = "white";
-      fill.style.backgroundColor = "black";
-    } else {
-      bar.style.backgroundColor = "black";
-      fill.style.backgroundColor = "white";
+    if (phase !== previousBarPhase) {
+      bar.classList.toggle("alternate", phase === 1);
+      previousBarPhase = phase;
     }
 
-    fill.style.width = widthPercent + "%";
+    fill.style.transform = `scaleX(${progressInPhase / 5})`;
   };
 
   const main = async () => {
     try {
-      let currentTime = new Date();
-      let synchronizedTime = currentTime;
-      let remainingMilliseconds = 0;
       let serverTimeOffset = 0;
-      let serverTimeOffsetRange = 0;
+      let lastSyncAt = null;
+      let syncState = "local";
       let syncPromise = null;
+      let clockTimeout;
 
       // set font size on page load
       resizeFont();
@@ -244,36 +225,27 @@
 
       // Start analog clock with local time immediately
       syncAnalogClockToOffset(0);
+      setStatsText("Estimating server time; showing local time until synchronised...");
 
-      // initial update of clock with local time, not dimmed
-      updateClock(synchronizedTime, { highlight: false, dim: false });
-      setStatsText("Fetching accurate time...");
+      const renderClock = () => {
+        clearTimeout(clockTimeout);
+        if (
+          syncState === "synchronised" &&
+          performance.now() - lastSyncAt > syncIntervalMs + 30_000
+        ) {
+          syncState = "stale";
+          setStatsText("Time estimate is stale; waiting for server synchronisation.");
+        }
 
-      // update the clock every second with local time initially
-      const clockInterval = setInterval(() => {
-        const now = new Date();
-        currentTime = now;
-
-        // Calculate the synchronized time by adding the time offset to the current time
-        // the +1000ms is because this fn is always run 1s behind
-        // IMPORTANT: this is the time displayed on the clock
-        synchronizedTime = new Date(
-          currentTime.getTime() + serverTimeOffset + 1000
-        );
-        const displayTime = synchronizedTime;
-
-        // Calculate the milliseconds remaining until the next second boundary
-        remainingMilliseconds = 1000 - synchronizedTime.getMilliseconds();
-
-        // calculate whether the second portion of synchronizedTime is a multiple of 5
-        // used to change font color, to help set watches
-        let highlight = displayTime.getSeconds() % 5 === 0;
-
-        // update the DOM every second, but delay until the next second boundary
-        setTimeout(() => {
-          updateClock(displayTime, { highlight, dim: false });
-        }, remainingMilliseconds);
-      }, 1000);
+        // Calculate at render time so delayed callbacks cannot display old seconds.
+        const now = new Date(Date.now() + serverTimeOffset);
+        updateClock(now, {
+          highlight: now.getSeconds() % 5 === 0,
+          dim: syncState !== "synchronised",
+        });
+        clockTimeout = setTimeout(renderClock, 1000 - now.getMilliseconds());
+      };
+      renderClock();
 
       // update the progress bar using requestAnimationFrame for very smooth animation
       const updateBarLoop = () => {
@@ -285,15 +257,43 @@
       updateBarLoop();
 
       const synchronizeWithServer = () => {
-        // Reuse an in-flight synchronization so interval and visibility events
+        // Reuse an in-flight synchronisation so interval and visibility events
         // cannot start overlapping groups of network requests.
         if (syncPromise) return syncPromise;
 
         syncPromise = getServerTimeOffsetEstimate()
-          .then(({ offset, range }) => {
+          .then(({ offset, range, roundTripTime }) => {
             serverTimeOffset = offset;
-            serverTimeOffsetRange = range;
+            lastSyncAt = performance.now();
+            syncState = "synchronised";
             syncAnalogClockToOffset(serverTimeOffset);
+            renderClock();
+
+            // +ve serverTimeOffset means the local clock is behind server time.
+            const p = document.createElement("p");
+            p.title = "Offset is the estimated local clock difference. RTT is the fastest round-trip time. Sample spread is not an accuracy bound.";
+            const strong = document.createElement("strong");
+            strong.textContent = getTimeOffsetDescription(serverTimeOffset);
+            p.append(
+              "Your clock is ",
+              strong,
+              `. Offset: ${(-serverTimeOffset / 1000).toFixed(3)} s · ` +
+                `spread: ${range.toFixed(0)} ms · ` +
+                `RTT: ${roundTripTime.toFixed(0)} ms.`
+            );
+            stats.replaceChildren(p);
+          })
+          .catch((error) => {
+            console.warn("Time synchronisation failed:", error);
+            syncState = lastSyncAt === null ? "local" : "stale";
+            const message = error instanceof Error ? error.message : String(error);
+            setStatsText(
+              `Could not sync with server time: ${message}. ` +
+                (lastSyncAt === null
+                  ? "Showing local time."
+                  : "Showing the last server estimate; it may be inaccurate.")
+            );
+            renderClock();
           })
           .finally(() => {
             syncPromise = null;
@@ -304,41 +304,16 @@
 
       // Retry periodically so oscillator drift, sleep/resume, and manual system
       // clock adjustments do not permanently invalidate the initial offset.
-      setInterval(() => {
-        synchronizeWithServer().catch((error) => {
-          console.warn("Background time synchronization failed:", error);
-        });
-      }, 5 * 60 * 1000);
+      setInterval(synchronizeWithServer, syncIntervalMs);
 
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden) {
-          synchronizeWithServer().catch((error) => {
-            console.warn("Resume time synchronization failed:", error);
-          });
+          renderClock();
+          synchronizeWithServer();
         }
       });
 
       await synchronizeWithServer();
-
-      // update these stats on page, delay by 1.5s to allow the clock to update first
-      // +ve serverTimeOffset means local clock is running behind server clock
-      setTimeout(() => {
-        const stats = document.getElementById("stats");
-        const p = document.createElement("p");
-        const strong = document.createElement("strong");
-
-        strong.textContent = getTimeOffsetDescription(serverTimeOffset);
-        p.append(
-          "Your clock is ",
-          strong,
-          `. The difference from our server time is ${
-            serverTimeOffset > 0 ? "-" : "+"
-          }${(Math.abs(serverTimeOffset) / 1000).toFixed(3)} seconds (+/-${(
-            serverTimeOffsetRange / 2000
-          ).toFixed(3)} seconds)`
-        );
-        stats.replaceChildren(p);
-      }, 1500);
     } catch (error) {
       console.error(error);
 
